@@ -14,6 +14,23 @@ namespace lyren::paths {
     std::filesystem::path config_dir();
     std::filesystem::path state_dir();
     std::filesystem::path cache_dir();
+    inline constexpr const char *gnome_extension_uuid = "lyren-lyrics@huxint.github.io";
+
+    // XDG_DATA_HOME (default ~/.local/share), without creating it or adding a subdirectory.
+    std::filesystem::path data_home();
+    // Exact directories owned by Lyren (without creating them), used for full uninstall cleanup.
+    struct UserDataDirs {
+        std::filesystem::path config;
+        std::filesystem::path state;
+        std::filesystem::path cache;
+        std::filesystem::path gnome_extension;
+    };
+    UserDataDirs user_data_dirs();
+    // Removes a file, directory tree, or symlink (unlinking symlinks without touching their target).
+    // Returns true if the path was removed or did not exist.
+    bool remove_path(const std::filesystem::path &path);
+    // Removes all Lyren-owned directories (unlinking symlinks without deleting symlink targets).
+    bool remove_user_data_dirs(const UserDataDirs &dirs);
     // XDG user export directories with a "Lyren" subdirectory (not created until written to).
     std::filesystem::path pictures_dir();
     std::filesystem::path music_dir();

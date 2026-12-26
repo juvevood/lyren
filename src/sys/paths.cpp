@@ -132,6 +132,40 @@ namespace lyren::paths {
         static CachedXdg slot;
         return cached_xdg(slot, SD_PATH_USER_STATE_CACHE, "XDG_CACHE_HOME");
     }
+    std::filesystem::path data_home() {
+        return system_path(SD_PATH_USER_SHARED, nullptr);
+    }
+    UserDataDirs user_data_dirs() {
+        return {
+            .config = system_path(SD_PATH_USER_CONFIGURATION, "lyren"),
+            .state = system_path(SD_PATH_USER_STATE_PRIVATE, "lyren"),
+            .cache = system_path(SD_PATH_USER_STATE_CACHE, "lyren"),
+            .gnome_extension = data_home() / "gnome-shell" / "extensions" / gnome_extension_uuid,
+        };
+    }
+    bool remove_path(const std::filesystem::path &path) {
+        if (path.empty()) {
+            return true;
+        }
+        std::error_code ec;
+        const auto st = std::filesystem::symlink_status(path, ec);
+        if (ec || st.type() == std::filesystem::file_type::not_found) {
+            return !ec || ec == std::errc::no_such_file_or_directory;
+        }
+        if (std::filesystem::is_symlink(st)) {
+            std::filesystem::remove(path, ec);
+        } else {
+            std::filesystem::remove_all(path, ec);
+        }
+        return !ec;
+    }
+    bool remove_user_data_dirs(const UserDataDirs &dirs) {
+        const bool a = remove_path(dirs.gnome_extension);
+        const bool b = remove_path(dirs.cache);
+        const bool c = remove_path(dirs.state);
+        const bool d = remove_path(dirs.config);
+        return a && b && c && d;
+    }
     std::filesystem::path pictures_dir() {
         auto dir = xdg_user_dir("XDG_PICTURES_DIR", "Pictures");
         return dir.empty() ? cache_dir() / "pictures" : dir;

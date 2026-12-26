@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <format>
 #include <fstream>
 #include <utility>
 
@@ -63,6 +64,13 @@ namespace lyren {
     // without changing any primitive, so the textures' version is part of it.
     static uint64_t frame_key(std::span<const gfx::Prim> prims, uint32_t w, uint32_t h, uint64_t textures) {
         return std::hash<std::string_view>{}({reinterpret_cast<const char *>(prims.data()), prims.size_bytes()}) ^ (static_cast<uint64_t>(w) << 32 | h) ^ textures;
+    }
+
+    static std::string color_hex(ui::Color c) {
+        auto u8 = [](float v) {
+            return static_cast<unsigned>(std::lround(std::clamp(v, 0.f, 1.f) * 255.f));
+        };
+        return std::format("#{:02x}{:02x}{:02x}{:02x}", u8(c.r), u8(c.g), u8(c.b), u8(c.a));
     }
 
     Providers App::init_providers() {
@@ -193,6 +201,7 @@ namespace lyren {
 
     App::App(Loop &loop, Bus &bus, ConfigFile config, std::vector<std::string> script, std::vector<std::string> initial_uris)
     : loop_(loop),
+      bus_(bus),
       config_(std::move(config)),
       display_(loop),
       gpu_(display_.display),
@@ -223,6 +232,9 @@ namespace lyren {
                   }
                   if (tray_menu_) {
                       tray_surface_.frames.request();
+                  }
+                  if (lyrics_bus_ && lyrics_bus_->presenter_available() && shell_.desktop.enabled()) {
+                      sync_lyrics_bus();
                   }
               }
           },
@@ -263,6 +275,14 @@ namespace lyren {
                        .open_config =
                            [this] {
                                open_external(config_.path.string());
+                           },
+                       .purge_data =
+                           [this] {
+                               if (!script_.empty()) {
+                                   return log::info("purge user data requested");
+                               }
+                               purge_on_exit_ = true;
+                               loop_.quit();
                            },
                        .open_url =
                            [this](std::string_view url) {
@@ -363,7 +383,7 @@ namespace lyren {
         local_.set_folders(config_.config.local.folders);
         display_.on_outputs_changed = [this] {
             loop_.defer([this] {
-                sync_desktop_lyrics();
+                sync_desktop_lyrics(true);
                 request_redraw();
             });
         };
@@ -401,6 +421,26 @@ namespace lyren {
                                          [this] {
                                              shell_.playback.toggle();
                                          },
+                                     .next =
+                                         [this] {
+                                             shell_.playback.skip(1);
+                                         },
+                                     .previous =
+                                         [this] {
+                                             shell_.playback.skip(-1);
+                                         },
+                                     .toggle_lyrics =
+                                         [this] {
+                                             shell_.desktop.set_enabled(!shell_.desktop.enabled());
+                                         },
+                                     .show =
+                                         [this] {
+                                             show_window("");
+                                         },
+                                     .quit =
+                                         [this] {
+                                             loop_.quit();
+                                         },
                                      .scroll =
                                          [this](int delta, bool) {
                                              if (delta != 0) {
@@ -408,7 +448,58 @@ namespace lyren {
                                              }
                                          },
                                  },
-                                 std::move(icon));
+                                 std::move(icon), !display_.layer_shell);
+            lyrics_bus_ = LyricsBus::create(bus, {
+                                                     .set_enabled =
+                                                         [this](bool on) {
+                                                             shell_.desktop.set_enabled(on);
+                                                         },
+                                                     .set_island =
+                                                         [this](bool on) {
+                                                             shell_.desktop.set_island(on);
+                                                         },
+                                                     .cycle_aux =
+                                                         [this] {
+                                                             shell_.stage.cycle_aux();
+                                                         },
+                                                     .toggle_like =
+                                                         [this] {
+                                                             if (const Track *cur = shell_.playback.current(); cur && shell_.env.provider(*cur).capabilities.likes) {
+                                                                 shell_.library.toggle_like(*cur);
+                                                             }
+                                                         },
+                                                     .adjust_offset =
+                                                         [this](int32_t delta_ms) {
+                                                             shell_.playback.adjust_lyric_offset(delta_ms);
+                                                         },
+                                                     .show_window =
+                                                         [this] {
+                                                             show_window("");
+                                                         },
+                                                     .live_clock =
+                                                         [this] {
+                                                             return current_lyrics_clock();
+                                                         },
+                                                     .on_presenter_changed =
+                                                         [this](bool available) {
+                                                             loop_.defer([this, available] {
+                                                                 if (closing_) {
+                                                                     return;
+                                                                 }
+                                                                 if (available) {
+                                                                     seen_presenter_ = true;
+                                                                     sync_desktop_lyrics(true);
+                                                                 } else if (!seen_presenter_ && !display_.layer_shell && shell_.desktop.enabled()) {
+                                                                     // Startup probe found no external presenter; clear a stale saved toggle quietly.
+                                                                     // Keep the toggle intact on transient drops (e.g. GNOME Shell lock screen disable/enable).
+                                                                     shell_.desktop.set_enabled(false);
+                                                                 } else {
+                                                                     sync_lyrics_clock_timer();
+                                                                 }
+                                                                 request_redraw();
+                                                             });
+                                                         },
+                                                 });
             update_tray();
             global_shortcuts_ = GlobalShortcuts::create(bus, {
                                                                  .toggle =
@@ -433,9 +524,62 @@ namespace lyren {
                                                                      },
                                                              });
             shell_.global_shortcuts = global_shortcuts_.get();
+            if (!display_.layer_shell) {
+                gnome_ext_ = GnomeExtension::create(bus, {
+                                                             .on_change =
+                                                                 [this] {
+                                                                     request_redraw();
+                                                                 },
+                                                             .on_notice =
+                                                                 [this](std::string msg, bool is_error) {
+                                                                     if (is_error) {
+                                                                         log::warn("{}", msg);
+                                                                     }
+                                                                     main_.ui.toast(std::move(msg), is_error ? "triangle-alert" : "circle-check", is_error);
+                                                                     request_redraw();
+                                                                 },
+                                                             .on_toggled =
+                                                                 [this](bool active) {
+                                                                     loop_.defer([this, active] {
+                                                                         if (closing_) {
+                                                                             return;
+                                                                         }
+                                                                         if (active) {
+                                                                             seen_presenter_ = true;
+                                                                             if (!shell_.desktop.enabled()) {
+                                                                                 shell_.desktop.set_enabled(true);
+                                                                             } else {
+                                                                                 sync_desktop_lyrics(true);
+                                                                             }
+                                                                         } else if (shell_.desktop.enabled()) {
+                                                                             shell_.desktop.set_enabled(false);
+                                                                         }
+                                                                         request_redraw();
+                                                                     });
+                                                                 },
+                                                         });
+                shell_.gnome_extension = gnome_ext_.get();
+            }
             shell_.playback.on_publish = [this] {
                 update_tray();
+                sync_lyrics_bus();
             };
+            shell_.playback.on_lyrics = [this] {
+                sync_lyrics_bus();
+            };
+            shell_.playback.on_seeked = [this](double song_at) {
+                if (lyrics_bus_) {
+                    lyrics_bus_->sync_clock({.advancing = shell_.playback.advancing(),
+                                             .position_us = static_cast<int64_t>(std::llround(song_at * 1e6)),
+                                             .rate = shell_.playback.speed(),
+                                             .monotonic_us = monotonic_us_now()});
+                }
+            };
+            shell_.library.subscribe([this](const Library::Event &e) {
+                if (e.kind == Library::Event::Kind::liked || e.kind == Library::Event::Kind::loaded || e.kind == Library::Event::Kind::left) {
+                    sync_lyrics_bus();
+                }
+            });
             bus.watch_color_scheme([this](bool dark) {
                 if (std::exchange(shell_.theme_env.system_dark, dark) != dark && config_.config.theme.mode == ThemeMode::system) {
                     loop_.defer([this] {
@@ -619,6 +763,19 @@ namespace lyren {
         }
         const Track *t = shell_.playback.current();
         tray_->set_tooltip(t ? t->title : "Lyren", t ? t->artist : "");
+        const size_t qn = shell_.playback.queue().size();
+        std::string label;
+        if (t) {
+            label = t->artist.empty() ? t->title : std::format("{} · {}", t->title, t->artist);
+        }
+        tray_->set_menu_state({
+            .track_label = std::move(label),
+            .has_track = t != nullptr,
+            .playing = shell_.playback.playing(),
+            .can_prev = qn > 1,
+            .can_next = qn > 1 || (t && shell_.playback.radio({t->source, t->instance})),
+            .lyrics_enabled = shell_.desktop.enabled(),
+        });
     }
 
     ui::Theme App::resolve_theme(double now, bool &accent_moving) {
@@ -638,8 +795,20 @@ namespace lyren {
 
     App::~App() {
         closing_ = true;
+        bus_.watch_color_scheme({});
         shell_.global_shortcuts = nullptr;
-        shell_.save(window_ ? std::optional{window_->normal_size()} : std::optional{std::pair{saved_w_, saved_h_}}, true);
+        shell_.gnome_extension = nullptr;
+        shell_.playback.on_publish = nullptr;
+        shell_.playback.on_lyrics = nullptr;
+        shell_.playback.on_seeked = nullptr;
+        gnome_ext_.reset();
+        lyrics_bus_.reset();
+        tray_.reset();
+        if (!purge_on_exit_) {
+            shell_.save(window_ ? std::optional{window_->normal_size()} : std::optional{std::pair{saved_w_, saved_h_}}, true);
+        } else {
+            player_.stop();
+        }
         if (lyrics_) {
             close_desktop_lyrics();
         }
@@ -651,6 +820,7 @@ namespace lyren {
         window_.reset();
         loop_.cancel(idle_timer_);
         loop_.cancel(hide_trim_timer_);
+        loop_.cancel(lyrics_clock_timer_);
         audio::Spool::shutdown_cache();
     }
 
@@ -695,7 +865,8 @@ namespace lyren {
         set_language(config_.config.interface.language);
         std::string errors;
         ui::Theme next = ui::Theme::from(config_.config, errors, shell_.theme_env);
-        if (!theme_ready_) {
+        const bool startup = !theme_ready_;
+        if (startup) {
             theme_ = frame_theme_ = theme_from_ = std::move(next);
             theme_ready_ = true;
         } else {
@@ -712,7 +883,8 @@ namespace lyren {
         if (!errors.empty()) {
             toast(errors.substr(0, errors.find('\n')));
         }
-        sync_desktop_lyrics();
+        update_tray();
+        sync_desktop_lyrics(startup);
         request_redraw();
     }
 
@@ -1008,11 +1180,110 @@ namespace lyren {
         main_.frames.after(ui, frame_start, start_, config_.config.render.max_fps);
     }
 
-    void App::sync_desktop_lyrics() {
-        bool want = shell_.desktop.enabled();
+    LyricsClock App::current_lyrics_clock() {
+        return {
+            .advancing = shell_.playback.advancing(),
+            .position_us = static_cast<int64_t>(std::llround(shell_.playback.song_time() * 1e6)),
+            .rate = shell_.playback.speed(),
+            .monotonic_us = monotonic_us_now(),
+        };
+    }
+
+    void App::sync_lyrics_clock_timer() {
+        const bool want = !closing_ && lyrics_bus_ && lyrics_bus_->presenter_available() && shell_.desktop.enabled() && shell_.playback.playing();
+        if (!want) {
+            loop_.cancel(std::exchange(lyrics_clock_timer_, 0));
+            return;
+        }
+        if (lyrics_clock_timer_) {
+            return;
+        }
+        auto tick = [this](this auto &&self) -> void {
+            lyrics_clock_timer_ = loop_.after(250ms, [this, self] {
+                lyrics_clock_timer_ = 0;
+                if (closing_ || !lyrics_bus_ || !lyrics_bus_->presenter_available() || !shell_.desktop.enabled() || !shell_.playback.playing()) {
+                    return;
+                }
+                lyrics_bus_->check_clock(current_lyrics_clock());
+                self();
+            });
+        };
+        tick();
+    }
+
+    void App::sync_lyrics_bus() {
+        if (!lyrics_bus_ || closing_) {
+            return;
+        }
+        const Track *cur = shell_.playback.current();
+        const bool external_active = lyrics_bus_->presenter_available() && shell_.desktop.enabled();
+        const ui::Color accent = theme_.auto_accent ? shell_.stage_accent(theme_.stage_accent, external_active) : theme_.stage_accent;
+        const auto &opts = config_.config.desktop_lyrics;
+        LyricsBusState st{
+            .enabled = shell_.desktop.enabled(),
+            .island = shell_.desktop.is_island(),
+            .aux = shell_.stage.aux(),
+            .loading = shell_.playback.lyrics_loading(),
+            .offset_ms = shell_.playback.lyric_offset_ms(),
+            .track_at = shell_.playback.changed_at(),
+            .lyrics_serial = shell_.playback.lyrics_serial(),
+            .style =
+                {
+                    .lines = opts.lines,
+                    .align = opts.align,
+                    .font_size = theme_.lyric_size,
+                    .font_family = config_.config.theme.fonts.lyrics,
+                    .sung_color = color_hex(theme_.lyric_sung.value_or(accent)),
+                    .text_color = color_hex(theme_.lyric_text),
+                    .outline_color = color_hex(theme_.lyric_outline),
+                    .accent_color = color_hex(accent),
+                    .opacity = theme_.lyric_opacity,
+                    .auto_hide = opts.auto_hide,
+                    .island_progress = opts.island.progress,
+                    .island_translation = opts.island.translation,
+                },
+            .clock = current_lyrics_clock(),
+        };
+        if (cur) {
+            st.title = cur->title;
+            st.artist = cur->artist;
+            st.duration_us = static_cast<int64_t>(std::llround(shell_.playback.timeline().duration() * 1e6));
+            st.can_like = shell_.env.provider(*cur).capabilities.likes;
+            st.liked = st.can_like && shell_.library.liked(*cur);
+        }
+        lyrics_bus_->update(st, shell_.playback.lyrics());
+        sync_lyrics_clock_timer();
+    }
+
+    void App::sync_desktop_lyrics(bool quiet) {
+        const bool want = shell_.desktop.enabled();
         if (want && !display_.layer_shell) {
+            if (lyrics_bus_ && (lyrics_bus_->presenter_available() || lyrics_bus_->presenter_pending())) {
+                update_tray();
+                sync_lyrics_bus();
+                return;
+            }
             shell_.desktop.set_enabled(false);
-            return toast(std::string(tr("Desktop lyrics require a compositor with layer-shell support")));
+            update_tray();
+            sync_lyrics_bus();
+            if (gnome_ext_ && gnome_ext_->available()) {
+                using S = GnomeExtension::Status;
+                const S st = gnome_ext_->status();
+                if (!quiet && st == S::disabled) {
+                    gnome_ext_->set_enabled(true);
+                } else if (!quiet) {
+                    if (st == S::relogin) {
+                        toast(std::string(tr("GNOME Shell extension installed; log out and back in to activate")));
+                    } else if (st == S::error) {
+                        toast(std::string(tr("Failed to load in GNOME Shell")));
+                    } else {
+                        toast(std::string(tr("Install the GNOME Shell extension in Settings to use desktop lyrics")));
+                    }
+                }
+            } else if (!quiet) {
+                toast(std::string(tr("Desktop lyrics require layer-shell or the GNOME Shell extension")));
+            }
+            return;
         }
         const std::string &wanted_name = config_.config.desktop_lyrics.output;
         wl_output *wanted_output = display_.find_output(wanted_name);
@@ -1060,6 +1331,8 @@ namespace lyren {
         if (lyrics_) {
             overlay_.frames.request();
         }
+        update_tray();
+        sync_lyrics_bus();
     }
 
     void App::close_desktop_lyrics() {

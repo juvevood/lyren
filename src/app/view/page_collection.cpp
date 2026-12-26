@@ -352,7 +352,7 @@ namespace lyren {
         }
 
         // Tab content slides toward the tab or platform that was picked.
-        Rect content{body.x - 12, tab_bar.bottom() + 10, body.w + 24, r.bottom() - tab_bar.bottom() - 18};
+        Rect content{body.x - 12, tab_bar.bottom() + 10, body.w + 24, r.bottom() - tab_bar.bottom() - 10};
         Fade fade(p, tab_enter(ui, content));
         const double since = std::max({browser_.entered, browser_.tab_since, shown.since});
         const bool is_empty = shown.size() == 0;
@@ -700,8 +700,7 @@ namespace lyren {
                 case Page::daily: {
                     built_in_art(p, t, cov, 0.98f, t.radius_l(), "");
                     const float day_fs = std::round(std::lerp(std::lerp(type::numeral + 8, 42.f, lay.ck), 32.f, lay.sk));
-                    ui.label(cov, small_format<8>("{:02}", static_cast<unsigned>(browser_.today().day())), t.style(day_fs, white, text::semibold | text::tabular_nums),
-                             Align::center);
+                    ui.label(cov, int_text(static_cast<unsigned>(browser_.today().day())), t.style(day_fs, white, text::semibold), Align::center);
                     break;
                 }
                 default: {
@@ -1134,16 +1133,18 @@ namespace lyren {
             ui.push_clip({scroll_clip.x, cut_y, scroll_clip.w, std::max(0.f, scroll_clip.bottom() - cut_y)});
         }
 
-        Rect body{head.x - 12, r.y + body_top_rel - off, head.w + 24, r.bottom() - (r.y + body_top_rel) - 8};
+        Rect body{head.x - 12, r.y + body_top_rel - off, head.w + 24, r.bottom() - (r.y + body_top_rel)};
         {
             Fade tab_fade(p, page == Page::recent ? tab_enter(ui, body) : 1.f);
             const bool login = Browser::needs_login(page) && !signed_in();
-            if (tracks.empty() && page_status(ui, body, loading, list_error, login, Placeholder::rows)) {
+            const bool show_retry = !loading && !login && !list_error.empty();
+            const Rect status_r = show_retry ? Rect{body.x, body.y, body.w, std::max(0.f, body.h - 52.f)} : body;
+            if (tracks.empty() && page_status(ui, status_r, loading, list_error, login, Placeholder::rows)) {
                 detail_.list_was_loading = loading && !login;
-                if (!loading && !login && !list_error.empty()) {
-                    const auto centre = ui::center(body, std::min(body.w, 360.f), 156);
+                if (show_retry) {
+                    const auto box = ui::center(status_r, std::min(status_r.w, 360.f), 116.f);
                     const float rw = ui.button_width(lyren::tr("Retry"), true);
-                    if (ui.button(ui.id("list-retry"), {centre.x + (centre.w - rw) / 2, centre.y + 112, rw, control::medium}, lyren::tr("Retry"), ui::ButtonKind::secondary,
+                    if (ui.button(ui.id("list-retry"), {box.x + (box.w - rw) / 2, box.bottom() + 14.f, rw, control::medium}, lyren::tr("Retry"), ui::ButtonKind::secondary,
                                   "refresh-cw")) {
                         browser_.reload_list();
                     }

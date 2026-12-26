@@ -73,7 +73,7 @@ Lyren 遵循 XDG Base Directory 规范，首次启动自动生成默认配置文
 单实例运行模式下，重复启动会唤起已有窗口；也可通过命令行控制运行中实例或打开链接与本地文件:
 
 ```sh
-lyren [--toggle | --next | --prev | --lyrics | --open URL|PATH] [--debug] [--script FILE] [URL|PATH...]
+lyren [--toggle | --next | --prev | --lyrics | --open URL|PATH | --purge] [--debug] [--script FILE] [URL|PATH...]
 ```
 
 ### 默认快捷键
@@ -127,7 +127,8 @@ git config core.hooksPath .githooks
 | [src/gfx/](../src/gfx/) | `lyren_ui` | Vulkan 渲染上下文、自研着色器管线与多格式图像解码 |
 | [src/text/](../src/text/) | `lyren_ui` | Fontconfig 字体管理、HarfBuzz 整形、字形图集与 `nanosvg` 图标栅格化 |
 | [src/ui/](../src/ui/) | `lyren_ui` | 即时模式组件、明暗主题系统、动效曲线与快捷键管理 |
-| [src/sys/](../src/sys/) | `lyren_model` | TOML 配置、`systemd` 加密凭据、MPRIS、托盘与全局快捷键 |
+| [src/sys/](../src/sys/) | `lyren_model` | TOML 配置、`systemd` 加密凭据、MPRIS、`lyren.Lyrics`、托盘 (`dbusmenu`) 与全局快捷键 |
+| [contrib/gnome-shell/](../contrib/gnome-shell/) | — | GNOME Shell 45 – 50 桌面歌词扩展 (消费 `lyren.Lyrics` 与 MPRIS) |
 | [src/local/](../src/local/) | `lyren_model` | 本地音乐库扫描、`TagLib` 标签提取与 `inotify` 目录监听 |
 | [src/app/](../src/app/) | `lyren_lib` | 应用装配、图片工作池缓存、脚本回放与状态持久化 |
 | [src/app/model/](../src/app/model/) | `lyren_model` | 播放、跨平台匹配、本地歌单、离线固定、曲库、评论与社交状态机 |
